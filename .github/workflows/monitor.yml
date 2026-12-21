@@ -1,0 +1,39 @@
+name: Monitor previsioni GFS
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      giorni:
+        description: "Quanti giorni indietro recuperare (es. 7 per riempire lo storico)"
+        default: "1.5"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: monitor
+  cancel-in-progress: false
+
+jobs:
+  elabora:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Confronta i run
+        run: |
+          GIORNI="${{ github.event.inputs.giorni }}"
+          python monitor.py --days-back "${GIORNI:-1.5}" --max-runs 80
+      - name: Salva i risultati
+        run: |
+          git config user.name "meteo-monitor"
+          git config user.email "actions@users.noreply.github.com"
+          git add docs/data
+          git diff --cached --quiet || (git commit -m "Nuovi run elaborati" && git pull --rebase && git push)

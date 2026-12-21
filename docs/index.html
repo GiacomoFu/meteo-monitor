@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stabilità delle previsioni GFS</title>
+<script src="chart.umd.js"></script>
+<style>
+  :root { --ink:#1d2433; --muted:#667085; --line:#e4e7ec; --bg:#f7f8fa; --a:#1f6feb; --b:#d9480f; --warn:#c92a2a; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--bg); }
+  header { padding:24px 28px 8px; }
+  h1 { margin:0 0 4px; font-size:22px; }
+  header p { margin:0; color:var(--muted); max-width:900px; }
+  main { padding:12px 28px 40px; display:grid; gap:18px; max-width:1200px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:18px 20px; }
+  .controls { display:flex; flex-wrap:wrap; gap:18px 28px; align-items:flex-end; }
+  .ctl label { display:block; font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin-bottom:6px; }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  .seg button { border:0; background:#fff; padding:7px 12px; font:inherit; cursor:pointer; color:var(--ink); }
+  .seg button + button { border-left:1px solid var(--line); }
+  .seg button.on { background:var(--ink); color:#fff; }
+  select { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:8px; background:#fff; }
+  input[type=range] { width:200px; vertical-align:middle; }
+  .thr { font-variant-numeric:tabular-nums; font-weight:600; margin-left:8px; }
+  .verdict { display:flex; flex-wrap:wrap; gap:12px 36px; align-items:baseline; }
+  .big { font-size:30px; font-weight:700; }
+  .small { color:var(--muted); font-size:13px; }
+  h2 { font-size:16px; margin:0 0 10px; }
+  .chart { position:relative; height:380px; }
+  .empty { padding:50px; text-align:center; color:var(--muted); }
+  details { color:var(--muted); font-size:14px; }
+  details p { margin:6px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Fino a quando è attendibile la previsione?</h1>
+  <p>Ogni 6 ore il nuovo run del modello GFS viene confrontato con quello di 6 ore prima, sulle stesse ore future.
+     Finché i due run coincidono la previsione è stabile; dove iniziano a divergere, non è più attendibile.</p>
+</header>
+<main>
+  <section class="card controls">
+    <div class="ctl"><label>Area</label>
+      <div class="seg" id="area">
+        <button data-v="nord_italia_alpi" class="on">Nord Italia + Alpi</button>
+        <button data-v="europa_alpi_500km">Europa (500 km dalle Alpi)</button>
+      </div></div>
+    <div class="ctl"><label>Variabile</label>
+      <div class="seg" id="metric">
+        <button data-v="t850_rmse" class="on">Temperatura 850 hPa</button>
+        <button data-v="apcp_index">Precipitazioni</button>
+      </div></div>
+    <div class="ctl"><label>Run</label><select id="run"></select></div>
+    <div class="ctl"><label>Soglia di divergenza</label>
+      <input type="range" id="thr"><span class="thr" id="thrv"></span></div>
+    <div class="ctl"><label>Conferma</label>
+      <select id="persist">
+        <option value="1">oltre soglia 1 volta</option>
+        <option value="2" selected>oltre soglia per 12 h</option>
+        <option value="3">oltre soglia per 18 h</option>
+      </select></div>
+  </section>
+
+  <section class="card verdict" id="verdict"></section>
+
+  <section class="card">
+    <h2 id="c1title">Differenza tra run consecutivi per scadenza</h2>
+    <div class="chart"><canvas id="c1"></canvas></div>
+    <p class="small" id="c1note"></p>
+  </section>
+
+  <section class="card">
+    <h2>Storico: limite di attendibilità di ogni run</h2>
+    <div class="chart"><canvas id="c2"></canvas></div>
+    <p class="small">Per ogni run, la prima scadenza in cui la differenza supera la soglia scelta sopra (in giorni). Le due linee sono le due aree.</p>
+  </section>
+
+  <section class="card"><details>
+    <summary>Come si calcola</summary>
+    <p><b>Dati:</b> modello GFS della NOAA (run principale, risoluzione 0,25°), scaricati ogni volta che esce un run completo. Il run delle ore H viene confrontato con quello delle ore H−6 sugli stessi istanti futuri, da +6 h a +378 h.</p>
+    <p><b>Temperatura a 850 hPa:</b> scarto quadratico medio tra i due campi sull'area, in °C. 0 = identici.</p>
+    <p><b>Precipitazioni (accumulo in 6 ore):</b> indice da 0 a 1 = somma delle differenze assolute diviso la somma delle piogge previste dai due run. 0 = stessa pioggia negli stessi posti, 1 = piogge del tutto diverse. Quando piove pochissimo (meno di 1 mm medio) il denominatore viene fissato a 1 mm, per non segnalare come "divergenti" due pioviggini trascurabili.</p>
+    <p><b>Aree:</b> Nord Italia + Alpi = riquadro 43,5–48° N, 5,5–14° E. Europa = tutti i punti entro 500 km dall'arco alpino (da Nizza a Vienna). Ogni punto pesa in proporzione alla sua superficie.</p>
+    <p><b>Limite di attendibilità:</b> la prima scadenza in cui la differenza supera la soglia (con la conferma scelta, per evitare falsi allarmi isolati). La soglia si regola qui sopra e viene ricordata da questo browser.</p>
+  </details></section>
+</main>
+
+<script>
+const LEADS = Array.from({length: 63}, (_, i) => 6 * (i + 1));   // 6..378
+const METRICS = {
+  t850_rmse:  { label: "Differenza T850 (°C)", unit: "°C", min: 0, max: 6, step: 0.1, def: 1.5, dec: 1 },
+  apcp_index: { label: "Indice di diversità delle precipitazioni (0–1)", unit: "", min: 0, max: 1, step: 0.05, def: 0.5, dec: 2 },
+};
+const AREAS = { nord_italia_alpi: "Nord Italia + Alpi", europa_alpi_500km: "Europa (500 km dalle Alpi)" };
+const COLORS = { nord_italia_alpi: "#1f6feb", europa_alpi_500km: "#d9480f" };
+
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+};
+const state = { area: "nord_italia_alpi", metric: "t850_rmse", run: null, persist: 2, thr: {} };
+state.thr = store.get("soglie", {});
+let DATA = {};   // DATA[run][area][metric] = [valori]
+let RUNS = [];
+let c1, c2;
+
+const fmtRome = new Intl.DateTimeFormat("it-IT", { timeZone: "Europe/Rome", weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+const runDate = r => new Date(r.replace(/T(\d\d)Z$/, "T$1:00:00Z"));
+const runLabel = r => { const d = runDate(r); return `${d.getUTCDate()}/${d.getUTCMonth() + 1} ${String(d.getUTCHours()).padStart(2, "0")}Z`; };
+const thr = () => state.thr[state.metric] ?? METRICS[state.metric].def;
+
+function limitIndex(vals, t, k) {
+  for (let i = 0; i + k <= vals.length; i++) {
+    let ok = true;
+    for (let j = i; j < i + k; j++) if (vals[j] == null || vals[j] < t) { ok = false; break; }
+    if (ok) return i;
+  }
+  return -1;
+}
+
+async function load() {
+  let text = "";
+  try { const r = await fetch("data/results.csv?t=" + Date.now()); if (r.ok) text = await r.text(); } catch {}
+  const lines = text.trim().split("\n").slice(1).filter(Boolean);
+  for (const ln of lines) {
+    const [run, , area, metric, vals] = ln.split(",");
+    const arr = vals.split(";").map(v => v === "" ? null : +v);
+    ((DATA[run] ??= {})[area] ??= {})[metric] = arr;
+  }
+  RUNS = Object.keys(DATA).sort();
+  const sel = document.getElementById("run");
+  sel.innerHTML = RUNS.slice().reverse().map(r => `<option value="${r}">${runLabel(r)} (${fmtRome.format(runDate(r))})</option>`).join("");
+  state.run = RUNS[RUNS.length - 1] ?? null;
+  if (!RUNS.length) {
+    document.getElementById("verdict").innerHTML = '<div class="empty">Ancora nessun dato: il primo confronto comparirà qui quando sarà elaborato il primo run (entro qualche ora dall\'attivazione).</div>';
+  }
+  render();
+}
+
+function series(run) { return DATA[run]?.[state.area]?.[state.metric] ?? null; }
+
+function median(arr) { const a = arr.filter(v => v != null).sort((x, y) => x - y); if (!a.length) return null; const m = a.length >> 1; return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2; }
+
+function render() {
+  const M = METRICS[state.metric];
+  const range = document.getElementById("thr");
+  Object.assign(range, { min: M.min, max: M.max, step: M.step }); range.value = thr();
+  document.getElementById("thrv").textContent = (+thr()).toFixed(M.dec) + (M.unit ? " " + M.unit : "");
+  if (!state.run) return;
+
+  const vals = series(state.run) || [];
+  const i = limitIndex(vals, thr(), state.persist);
+  const v = document.getElementById("verdict");
+  const r0 = runDate(state.run);
+  if (i >= 0) {
+    const lead = LEADS[i], valid = new Date(r0.getTime() + lead * 3600e3);
+    const stable = i > 0 ? LEADS[i - 1] : 0;
+    v.innerHTML = `<div><div class="small">Run ${runLabel(state.run)} · ${AREAS[state.area]}</div>
+      <div class="big">attendibile fino a +${stable} h</div>
+      <div class="small">circa ${(stable / 24).toFixed(1).replace(".", ",")} giorni</div></div>
+      <div><div class="small">Da qui in poi i run divergono</div><div class="big" style="color:var(--warn)">${fmtRome.format(valid)}</div>
+      <div class="small">ora italiana (scadenza +${lead} h)</div></div>`;
+  } else {
+    v.innerHTML = `<div><div class="small">Run ${runLabel(state.run)} · ${AREAS[state.area]}</div>
+      <div class="big">nessuna divergenza oltre soglia fino a +378 h</div></div>`;
+  }
+
+  // ---- grafico 1: curva del run scelto + run precedenti + mediana 30 giorni
+  const idx = RUNS.indexOf(state.run);
+  const prevRuns = RUNS.slice(Math.max(0, idx - 4), idx);
+  const recent = RUNS.filter(r => (r0 - runDate(r)) / 864e5 <= 30 && runDate(r) <= r0);
+  const med = LEADS.map((_, k) => median(recent.map(r => series(r)?.[k] ?? null)));
+  const pts = a => a ? LEADS.map((x, k) => ({ x, y: a[k] })) : [];
+  const ds = [
+    ...prevRuns.map((r, n) => ({ label: "run " + runLabel(r), data: pts(series(r)), borderColor: `rgba(102,112,133,${0.2 + 0.12 * n})`, borderWidth: 1, pointRadius: 0 })),
+    { label: "mediana ultimi 30 giorni", data: pts(med), borderColor: "#98a2b3", borderDash: [6, 4], borderWidth: 1.5, pointRadius: 0 },
+    { label: "run " + runLabel(state.run), data: pts(vals), borderColor: COLORS[state.area], borderWidth: 2.5, pointRadius: 0, pointHoverRadius: 4 },
+    { label: "soglia", data: [{ x: 6, y: +thr() }, { x: 378, y: +thr() }], borderColor: "#c92a2a", borderDash: [3, 3], borderWidth: 1.5, pointRadius: 0 },
+  ];
+  if (i >= 0) ds.push({ label: "inizio divergenza", data: [{ x: LEADS[i], y: 0 }, { x: LEADS[i], y: M.max }], borderColor: "rgba(201,42,42,.35)", borderWidth: 6, pointRadius: 0 });
+  document.getElementById("c1title").textContent = `${M.label} tra il run ${runLabel(state.run)} e il precedente`;
+  document.getElementById("c1note").textContent = "In ascissa la distanza nel futuro dal momento del run (giorni e ore); in ordinata quanto differiscono le due previsioni per quell'istante. In grigio i 4 run precedenti, tratteggiata la mediana degli ultimi 30 giorni.";
+  const yMax = Math.max(+thr() * 1.3, ...vals.filter(x => x != null), state.metric === "apcp_index" ? 1 : 0);
+  const opt1 = {
+    animation: false, maintainAspectRatio: false, interaction: { mode: "nearest", axis: "x", intersect: false },
+    plugins: { legend: { labels: { boxWidth: 14, filter: it => it.text !== "inizio divergenza" } },
+      tooltip: { callbacks: { title: it => { const L = it[0].parsed.x; return `+${L} h · ${fmtRome.format(new Date(r0.getTime() + L * 3600e3))}`; },
+                              label: it => `${it.dataset.label}: ${it.parsed.y?.toFixed(M.dec)}` } } },
+    scales: {
+      x: { type: "linear", min: 0, max: 384, ticks: { stepSize: 24, callback: x => x % 24 === 0 ? `${x / 24} g` : "" }, title: { display: true, text: "distanza nel futuro (giorni)" } },
+      y: { min: 0, max: state.metric === "apcp_index" ? 1 : Math.ceil(yMax), title: { display: true, text: M.label } },
+    },
+  };
+  c1?.destroy(); c1 = new Chart(document.getElementById("c1"), { type: "line", data: { datasets: ds }, options: opt1 });
+
+  // ---- grafico 2: storico del limite per entrambe le aree
+  const ds2 = Object.keys(AREAS).map(a => ({
+    label: AREAS[a], borderColor: COLORS[a], backgroundColor: COLORS[a], pointRadius: 2, borderWidth: 1.5,
+    data: RUNS.map(r => { const s = DATA[r]?.[a]?.[state.metric]; if (!s) return null; const k = limitIndex(s, thr(), state.persist); return { x: runDate(r).getTime(), y: (k >= 0 ? LEADS[k] : 384) / 24, run: r }; }).filter(Boolean),
+  }));
+  const opt2 = {
+    animation: false, maintainAspectRatio: false,
+    plugins: { tooltip: { callbacks: { title: it => "run " + runLabel(it[0].raw.run), label: it => `${it.dataset.label}: diverge da +${(it.parsed.y * 24).toFixed(0)} h (${it.parsed.y.toFixed(1).replace(".", ",")} g)` } } },
+    scales: {
+      x: { type: "linear", ticks: { maxTicksLimit: 10, callback: t => { const d = new Date(t); return `${d.getUTCDate()}/${d.getUTCMonth() + 1}`; } }, title: { display: true, text: "data del run" } },
+      y: { min: 0, max: 16, title: { display: true, text: "limite di attendibilità (giorni)" } },
+    },
+    onClick: (e, els) => { if (els.length) { const r = ds2[els[0].datasetIndex].data[els[0].index].run; state.run = r; document.getElementById("run").value = r; render(); } },
+  };
+  c2?.destroy(); c2 = new Chart(document.getElementById("c2"), { type: "line", data: { datasets: ds2 }, options: opt2 });
+}
+
+function seg(id, key) {
+  document.getElementById(id).addEventListener("click", e => {
+    const b = e.target.closest("button"); if (!b) return;
+    state[key] = b.dataset.v;
+    document.querySelectorAll(`#${id} button`).forEach(x => x.classList.toggle("on", x === b));
+    render();
+  });
+}
+seg("area", "area"); seg("metric", "metric");
+document.getElementById("run").addEventListener("change", e => { state.run = e.target.value; render(); });
+document.getElementById("persist").addEventListener("change", e => { state.persist = +e.target.value; render(); });
+document.getElementById("thr").addEventListener("input", e => { state.thr[state.metric] = +e.target.value; store.set("soglie", state.thr); render(); });
+load();
+</script>
+</body>
+</html>

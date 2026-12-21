@@ -2,7 +2,7 @@ name: Monitor previsioni GFS
 
 on:
   schedule:
-    - cron: "23 * * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       giorni:

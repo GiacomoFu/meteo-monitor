@@ -192,20 +192,30 @@ function render() {
              borderWidth: sel ? 2.5 : 1.2, order: sel ? 0 : 1 };
   });
   const xMin = runDate(shown[0]).getTime(), xMax = r0.getTime() + 384 * H;
-  ds.push({ label: "soglia", data: [{ x: xMin, y: +thr() }, { x: xMax, y: +thr() }], borderColor: "#c92a2a", borderDash: [3, 3], borderWidth: 1.5, pointRadius: 0 });
-  if (i >= 0) { const xv = r0.getTime() + LEADS[i] * H; ds.push({ label: "inizio divergenza", data: [{ x: xv, y: 0 }, { x: xv, y: M.max }], borderColor: "rgba(201,42,42,.35)", borderWidth: 6, pointRadius: 0 }); }
-  const now = Date.now();
-  if (now > xMin && now < xMax) ds.push({ label: "adesso", data: [{ x: now, y: 0 }, { x: now, y: M.max }], borderColor: "#344054", borderDash: [2, 4], borderWidth: 1, pointRadius: 0 });
+  const divX = i >= 0 ? r0.getTime() + LEADS[i] * H : null, now = Date.now();
+  // linee di riferimento disegnate a parte (non sono curve: il popup le ignora)
+  const guides = { id: "guides", afterDatasetsDraw(ch) {
+    const { ctx, chartArea: a, scales: { x, y } } = ch; ctx.save();
+    const vline = (v, color, width, dash) => { if (v == null || v < x.min || v > x.max) return; const px = x.getPixelForValue(v);
+      ctx.strokeStyle = color; ctx.lineWidth = width; ctx.setLineDash(dash); ctx.beginPath(); ctx.moveTo(px, a.top); ctx.lineTo(px, a.bottom); ctx.stroke(); };
+    vline(divX, "rgba(201,42,42,.35)", 6, []);
+    vline(now, "#344054", 1, [2, 4]);
+    const py = y.getPixelForValue(+thr());
+    ctx.strokeStyle = "#c92a2a"; ctx.lineWidth = 1.5; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(a.left, py); ctx.lineTo(a.right, py); ctx.stroke();
+    ctx.restore(); } };
   document.getElementById("c1title").textContent = `${M.label}: ultimi ${shown.length} run, ciascuno confrontato con il precedente`;
-  document.getElementById("c1note").textContent = "In ascissa la data e l'ora a cui si riferisce la previsione (uguale per tutti i run); in ordinata quanto differiscono, per quell'istante, il run e quello di 6 ore prima. In colore il run scelto, in grigio i precedenti (più chiari i più vecchi). La linea tratteggiata scura è il momento attuale.";
+  document.getElementById("c1note").textContent = "In ascissa la data e l'ora a cui si riferisce la previsione (uguale per tutti i run); in ordinata quanto differiscono, per quell'istante, il run e quello di 6 ore prima. In colore il run scelto, in grigio i precedenti (più chiari i più vecchi). Linea rossa tratteggiata: soglia; banda rossa: inizio della divergenza del run scelto; linea scura tratteggiata: adesso.";
   const allY = shown.flatMap(r => (series(r) || []).filter(x => x != null));
   const yMax = Math.max(+thr() * 1.3, ...allY, 0.5);
+  const unit = M.unit ? " " + M.unit : "";
   const opt1 = {
-    animation: false, maintainAspectRatio: false, interaction: { mode: "nearest", axis: "x", intersect: false },
-    plugins: { legend: { labels: { boxWidth: 14, filter: it => !["inizio divergenza", "adesso"].includes(it.text) } },
-      tooltip: { filter: it => it.dataset.run, callbacks: {
+    animation: false, maintainAspectRatio: false,
+    interaction: { mode: "nearest", axis: "xy", intersect: false },
+    plugins: { legend: { labels: { boxWidth: 14 } },
+      tooltip: { displayColors: false, callbacks: {
         title: it => fmtRome.format(new Date(it[0].parsed.x)),
-        label: it => `${it.dataset.label} (+${it.raw.L} h): ${it.parsed.y?.toFixed(M.dec)}` } } },
+        label: it => [`${it.dataset.label}, scadenza +${it.raw.L} h`,
+                      `scarto rispetto al run precedente: ${it.parsed.y == null ? "n.d." : it.parsed.y.toFixed(M.dec).replace(".", ",") + unit}`] } } },
     scales: {
       x: { type: "linear", min: xMin, max: xMax,
            afterBuildTicks: sc => { sc.ticks = romeMidnights(sc.min, sc.max).map(value => ({ value })); },
@@ -214,7 +224,7 @@ function render() {
       y: { min: 0, max: state.metric === "apcp_index" ? 1 : Math.ceil(yMax), title: { display: true, text: M.label } },
     },
   };
-  c1?.destroy(); c1 = new Chart(document.getElementById("c1"), { type: "line", data: { datasets: ds }, options: opt1 });
+  c1?.destroy(); c1 = new Chart(document.getElementById("c1"), { type: "line", data: { datasets: ds }, options: opt1, plugins: [guides] });
 
   // ---- grafico 2: storico del limite per entrambe le aree
   const ds2 = Object.keys(AREAS).map(a => ({

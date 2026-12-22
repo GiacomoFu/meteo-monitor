@@ -24,6 +24,7 @@ import datetime as dt
 import json
 import math
 import os
+import random
 import re
 import sys
 import threading
@@ -34,7 +35,7 @@ import numpy as np
 import requests
 
 STEP = 6                      # ore tra due scadenze
-BACKFILL_DAYS = 14            # storico recuperato automaticamente per i file nuovi
+BACKFILL_DAYS = 14            # a ogni avvio si riprovano i run mancanti di questo periodo
 TIME_BUDGET_S = 80 * 60       # oltre questo tempo non si iniziano nuovi run
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -48,9 +49,9 @@ ECMWF_BASES = ["https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
 
 ALL_RUNS, MAIN_RUNS = (0, 6, 12, 18), (0, 12)
 MODELS = {
-    "gfs": dict(max_lead=384, bases=GFS_BASES),
-    "aifs": dict(max_lead=360, bases=ECMWF_BASES, folder="aifs-single"),
-    "ifs": dict(max_lead=360, bases=ECMWF_BASES, folder="ifs"),
+    "gfs": dict(max_lead=384, bases=GFS_BASES, workers=8),
+    "ifs": dict(max_lead=360, bases=ECMWF_BASES, folder="ifs", workers=4),
+    "aifs": dict(max_lead=360, bases=ECMWF_BASES, folder="aifs-single", workers=4),
 }
 # (file, modello, distanza in ore tra i due run, ore dei run considerati)
 DATASETS = [
@@ -84,17 +85,22 @@ session.headers["User-Agent"] = "meteo-monitor (github actions)"
 
 
 def http_get(url, headers=None, tries=5):
+    """Risposta se il file c'è, None se non esiste. Se il server è sovraccarico
+    (es. 503) riprova con attese crescenti, poi segnala il motivo."""
+    why = ""
     for i in range(tries):
+        if i:
+            time.sleep(min(30, 2 ** i) + random.random())
         try:
             r = session.get(url, headers=headers, timeout=60)
             if r.status_code in (200, 206):
                 return r
             if r.status_code in (403, 404):
                 return None
-        except requests.RequestException:
-            pass
-        time.sleep(2 * (i + 1))
-    raise RuntimeError(f"Download fallito: {url}")
+            why = f"HTTP {r.status_code}"
+        except requests.RequestException as e:
+            why = type(e).__name__
+    raise RuntimeError(f"Download fallito ({why}): {url}")
 
 
 def run_id(t):
@@ -309,15 +315,31 @@ def rain_6h_ecmwf(tot):
 def fetch_run(model, base, run, grid):
     """Restituisce {'t850': {lead: campo}, 'apcp6': {lead: campo}} per un run."""
     one = fetch_lead_gfs if model == "gfs" else fetch_lead_ecmwf
+    good = {"base": base}                        # ultima fonte che ha risposto
 
-    def job(L):
-        url, idx = file_url(model, base, run, L)
-        r = http_get(idx)
+    def attempt(b, L):
+        url, idx = file_url(model, b, run, L)
+        r = http_get(idx, tries=2)
         if r is None:
             raise RuntimeError(f"Manca l'indice {idx}")
         return (L, *one(url, r.text, L, grid))
 
-    with ThreadPoolExecutor(8) as ex:
+    def job(L):
+        last = None
+        for k in range(4):                       # più giri tra le fonti disponibili
+            if k:
+                time.sleep(5 * 2 ** k + 5 * random.random())
+            first = good["base"]
+            for b in [first] + [x for x in MODELS[model]["bases"] if x != first]:
+                try:
+                    out = attempt(b, L)
+                    good["base"] = b
+                    return out
+                except RuntimeError as e:
+                    last = last or e
+        raise last
+
+    with ThreadPoolExecutor(MODELS[model]["workers"]) as ex:
         res = list(ex.map(job, leads(model)))
     t850 = {L: t for L, t, _ in res}
     rain = {L: p for L, _, p in res}
@@ -403,9 +425,7 @@ def plan(model, now, days_back):
         if m != model:
             continue
         done = load_done(name)
-        first = parse_run_id(min(done)) if done else now
-        filled = now - first > dt.timedelta(days=BACKFILL_DAYS - 1)
-        for r in candidate_runs(now, days_back if filled else max(days_back, BACKFILL_DAYS)):
+        for r in candidate_runs(now, max(days_back, BACKFILL_DAYS)):
             if r.hour in hours and run_id(r) not in done:
                 todo.setdefault(r, []).append((name, gap))
     return dict(sorted(todo.items()))

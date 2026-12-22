@@ -1,40 +1,65 @@
 """
-Monitor della stabilità delle previsioni GFS tra run consecutivi.
+Monitor della stabilità delle previsioni tra run consecutivi, per tre modelli:
+  - GFS (NOAA)            run ogni 6 ore, fino a +384 h
+  - ECMWF AIFS (IA)       run ogni 6 ore, fino a +360 h
+  - ECMWF IFS (classico)  run delle 00 e 12 UTC, fino a +360 h
 
-Ogni run GFS (00, 06, 12, 18 UTC) viene confrontato con il run precedente
-(6 ore prima) sulle stesse ore valide. Per ogni scadenza (+6h, +12h, ... +378h)
-si calcola quanto sono diverse le due previsioni, separatamente per:
+Ogni run viene confrontato con uno precedente sulle stesse ore valide. Per ogni
+scadenza si calcola quanto sono diverse le due previsioni, separatamente per:
   - temperatura a 850 hPa  -> scarto quadratico medio (RMSE) in °C
   - precipitazione in 6 h  -> indice di diversità da 0 (identiche) a 1 (opposte)
                               e scarto medio assoluto in mm
 e per due aree: Nord Italia + Alpi, ed Europa entro 500 km dall'arco alpino.
 
-I dati sono quelli ufficiali NOAA, copia pubblica su AWS (nessuna chiave necessaria).
-I risultati vengono aggiunti a docs/data/results.csv, letto dalla pagina web.
+Risultati in docs/data/, letti dalla pagina web:
+  results.csv, aifs_6h.csv                     confronto con il run di 6 ore prima
+  gfs_12h.csv, aifs_12h.csv, ifs_12h.csv       confronto con il run di 12 ore prima
+                                               (solo 00 e 12 UTC: confronto tra modelli)
+Fonti: NOAA; ECMWF open data (licenza CC-BY-4.0). Nessuna chiave necessaria.
 """
 
 import argparse
 import csv
 import datetime as dt
+import json
 import math
 import os
 import re
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import requests
 
-BASE = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
-STEP = 6                      # ore tra un run e l'altro e tra due scadenze
-MAX_LEAD = 384                # ultima scadenza GFS
-LEADS = list(range(STEP, MAX_LEAD + 1, STEP))            # 6..384, scaricate per ogni run
-PAIR_LEADS = list(range(STEP, MAX_LEAD - STEP + 1, STEP))  # 6..378, confrontabili
+STEP = 6                      # ore tra due scadenze
+BACKFILL_DAYS = 14            # storico recuperato automaticamente per i file nuovi
+TIME_BUDGET_S = 80 * 60       # oltre questo tempo non si iniziano nuovi run
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RESULTS = os.path.join(HERE, "docs", "data", "results.csv")
+DATA_DIR = os.path.join(HERE, "docs", "data")
 FIELDS = ["run", "prev_run", "area", "metric", "values"]
+
+GFS_BASES = ["https://noaa-gfs-bdp-pds.s3.amazonaws.com"]
+ECMWF_BASES = ["https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
+               "https://storage.googleapis.com/ecmwf-open-data",
+               "https://data.ecmwf.int/forecasts"]
+
+ALL_RUNS, MAIN_RUNS = (0, 6, 12, 18), (0, 12)
+MODELS = {
+    "gfs": dict(max_lead=384, bases=GFS_BASES),
+    "aifs": dict(max_lead=360, bases=ECMWF_BASES, folder="aifs-single"),
+    "ifs": dict(max_lead=360, bases=ECMWF_BASES, folder="ifs"),
+}
+# (file, modello, distanza in ore tra i due run, ore dei run considerati)
+DATASETS = [
+    ("results.csv", "gfs", 6, ALL_RUNS),
+    ("gfs_12h.csv", "gfs", 12, MAIN_RUNS),
+    ("aifs_6h.csv", "aifs", 6, ALL_RUNS),
+    ("aifs_12h.csv", "aifs", 12, MAIN_RUNS),
+    ("ifs_12h.csv", "ifs", 12, MAIN_RUNS),
+]
 
 # Riquadro di lavoro (contiene entrambe le aree)
 CROP = dict(lat_min=37.0, lat_max=55.5, lon_min=-7.0, lon_max=28.0)
@@ -80,16 +105,32 @@ def parse_run_id(s):
     return dt.datetime.strptime(s, "%Y-%m-%dT%HZ").replace(tzinfo=dt.timezone.utc)
 
 
-def file_url(run, lead):
-    return (f"{BASE}/gfs.{run:%Y%m%d}/{run:%H}/atmos/"
-            f"gfs.t{run:%H}z.pgrb2.0p25.f{lead:03d}")
+def file_url(model, base, run, lead):
+    """Indirizzo del file GRIB e del suo indice."""
+    if model == "gfs":
+        u = f"{base}/gfs.{run:%Y%m%d}/{run:%H}/atmos/gfs.t{run:%H}z.pgrb2.0p25.f{lead:03d}"
+        return u, u + ".idx"
+    u = (f"{base}/{run:%Y%m%d}/{run:%H}z/{MODELS[model]['folder']}/0p25/oper/"
+         f"{run:%Y%m%d%H}0000-{lead}h-oper-fc")
+    return u + ".grib2", u + ".index"
 
 
-def run_complete(run):
-    return http_get(file_url(run, MAX_LEAD) + ".idx") is not None
+def leads(model):
+    return list(range(STEP, MODELS[model]["max_lead"] + 1, STEP))
 
 
-# ---------------------------------------------------------------- indice .idx
+def find_base(model, run):
+    """Prima fonte in cui il run è completo (esiste l'ultima scadenza), o None."""
+    for base in MODELS[model]["bases"]:
+        try:
+            if http_get(file_url(model, base, run, MODELS[model]["max_lead"])[1], tries=2) is not None:
+                return base
+        except RuntimeError:
+            pass
+    return None
+
+
+# ---------------------------------------------------------------- indici
 
 def _hours(n, unit):
     n = int(n)
@@ -127,6 +168,23 @@ def pick_messages(entries, lead):
                 if b == lead and a in (0, lead - STEP):
                     apcp[a] = i
     return t_idx, apcp
+
+
+def pick_ecmwf(text):
+    """Dall'indice ECMWF (una riga JSON per campo): intervalli di T850 e tp."""
+    out = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        e = json.loads(line)
+        if e.get("param") == "t" and e.get("levtype") == "pl" and str(e.get("levelist")) == "850":
+            key = "t850"
+        elif e.get("param") == "tp" and e.get("levtype") == "sfc":
+            key = "tp"
+        else:
+            continue
+        out[key] = f"bytes={e['_offset']}-{e['_offset'] + e['_length'] - 1}"
+    return out
 
 
 # ---------------------------------------------------------------- griglia
@@ -176,47 +234,95 @@ def dist_to_arc_km(lat, lon):
 
 # ---------------------------------------------------------------- download
 
+_grib_lock = threading.Lock()
+
+
 def decode(blob):
+    """Campo su griglia lat 90..-90, lon 0..359,75, e unità di misura."""
     import pygrib
-    msg = pygrib.fromstring(blob)
-    v = msg.values
-    return np.ma.filled(v, np.nan) if np.ma.isMaskedArray(v) else v
+    with _grib_lock:
+        msg = pygrib.fromstring(blob)
+        v = msg.values
+        lat0 = float(msg["latitudeOfFirstGridPointInDegrees"])
+        lon0 = float(msg["longitudeOfFirstGridPointInDegrees"])
+        units = str(msg["units"])
+    v = np.ma.filled(v.astype(float), np.nan) if np.ma.isMaskedArray(v) else np.asarray(v)
+    if lat0 < 0:
+        v = v[::-1]
+    shift = int(round((lon0 % 360) / 0.25))      # ECMWF parte da 180°, GFS da 0°
+    if shift:
+        v = np.roll(v, shift, axis=1)
+    return v, units
 
 
-def fetch_lead(run, lead, grid):
-    url = file_url(run, lead)
-    r = http_get(url + ".idx")
+def get_field(url, rng, grid):
+    r = http_get(url, {"Range": rng})
     if r is None:
-        raise RuntimeError(f"Manca l'indice {url}.idx")
-    entries = parse_idx(r.text)
+        raise RuntimeError(f"File non trovato: {url}")
+    if r.status_code != 206:
+        raise RuntimeError(f"Il server non ha rispettato l'intervallo richiesto: {url}")
+    v, units = decode(r.content)
+    return grid.crop(v), units
+
+
+def fetch_lead_gfs(url, index_text, lead, grid):
+    entries = parse_idx(index_text)
     ti, apcp = pick_messages(entries, lead)
     if ti is None or not apcp:
         raise RuntimeError(f"Variabili non trovate in {url}")
-
-    def get(i):
-        return grid.crop(decode(http_get(url, {"Range": byte_range(entries, i)}).content))
-
-    t = get(ti) - 273.15
-    acc = {start: get(i) for start, i in apcp.items()}   # {ora d'inizio: campo}
-    return lead, t, acc
+    t = get_field(url, byte_range(entries, ti), grid)[0] - 273.15
+    # {ora d'inizio dell'accumulo: campo in mm}
+    return t, {start: get_field(url, byte_range(entries, i), grid)[0] for start, i in apcp.items()}
 
 
-def fetch_run(run, grid):
+def fetch_lead_ecmwf(url, index_text, lead, grid):
+    rng = pick_ecmwf(index_text)
+    if len(rng) != 2:
+        raise RuntimeError(f"Variabili non trovate in {url}")
+    t = get_field(url, rng["t850"], grid)[0] - 273.15
+    p, units = get_field(url, rng["tp"], grid)
+    if units == "m":                             # metri d'acqua -> mm
+        p = p * 1000.0
+    elif units not in ("kg m**-2", "kg m-2", "mm"):
+        raise RuntimeError(f"Unità della pioggia inattesa: {units}")
+    return t, p
+
+
+def rain_6h_gfs(acc, L):
+    if L - STEP in acc[L]:                       # pioggia delle ultime 6 ore, già pronta
+        return acc[L][L - STEP]
+    if 0 in acc[L] and 0 in acc.get(L - STEP, {}):
+        return acc[L][0] - acc[L - STEP][0]      # differenza tra due accumuli da 0
+    return np.full_like(next(iter(acc[L].values())), np.nan)
+
+
+def rain_6h_ecmwf(tot):
+    """La pioggia ECMWF è accumulata dall'inizio del run. Lo si verifica sui dati
+    (non deve mai calare) invece di fidarsi dei metadati."""
+    Ls = sorted(tot)
+    drops = np.mean([np.mean(tot[b] < tot[a] - 0.1) for a, b in zip(Ls[:-1], Ls[1:])])
+    if drops > 0.02:
+        raise RuntimeError("La pioggia ECMWF non risulta accumulata dall'inizio del run")
+    return {L: tot[L] - tot[L - STEP] if L > STEP else tot[L] for L in Ls}
+
+
+def fetch_run(model, base, run, grid):
     """Restituisce {'t850': {lead: campo}, 'apcp6': {lead: campo}} per un run."""
+    one = fetch_lead_gfs if model == "gfs" else fetch_lead_ecmwf
+
+    def job(L):
+        url, idx = file_url(model, base, run, L)
+        r = http_get(idx)
+        if r is None:
+            raise RuntimeError(f"Manca l'indice {idx}")
+        return (L, *one(url, r.text, L, grid))
+
     with ThreadPoolExecutor(8) as ex:
-        res = list(ex.map(lambda L: fetch_lead(run, L, grid), LEADS))
+        res = list(ex.map(job, leads(model)))
     t850 = {L: t for L, t, _ in res}
-    acc = {L: a for L, _, a in res}
-    apcp6 = {}
-    for L in LEADS:
-        if L - STEP in acc[L]:                 # pioggia delle ultime 6 ore, già pronta
-            p = acc[L][L - STEP]
-        elif 0 in acc[L] and 0 in acc.get(L - STEP, {}):
-            p = acc[L][0] - acc[L - STEP][0]   # differenza tra due accumuli da 0
-        else:
-            p = np.full_like(t850[L], np.nan)
-        apcp6[L] = np.clip(p, 0, None)
-    return {"t850": t850, "apcp6": apcp6}
+    rain = {L: p for L, _, p in res}
+    rain = ({L: rain_6h_gfs(rain, L) for L in rain} if model == "gfs" else rain_6h_ecmwf(rain))
+    return {"t850": t850, "apcp6": {L: np.clip(p, 0, None) for L, p in rain.items()}}
 
 
 # ---------------------------------------------------------------- metriche
@@ -237,37 +343,38 @@ def precip_index(a, b, w):
     return float(diff / max(tot, floor))
 
 
-def compare(cur, prev, grid):
-    """cur = run nuovo, prev = run di 6 ore prima. Stessa ora valida:
-    scadenza L del nuovo <-> scadenza L+6 del precedente."""
+def compare(cur, prev, grid, gap):
+    """cur = run nuovo, prev = run di 'gap' ore prima. Stessa ora valida:
+    scadenza L del nuovo <-> scadenza L+gap del precedente."""
+    pairs = [L for L in sorted(cur["t850"]) if L + gap in prev["t850"]]
     rows = []
     for area, w in grid.masks.items():
         series = {"t850_rmse": [], "apcp_index": [], "apcp_mae": []}
-        for L in PAIR_LEADS:
-            a, b = cur["t850"][L], prev["t850"][L + STEP]
-            series["t850_rmse"].append(rmse(a, b, w))
-            a, b = cur["apcp6"][L], prev["apcp6"][L + STEP]
+        for L in pairs:
+            series["t850_rmse"].append(rmse(cur["t850"][L], prev["t850"][L + gap], w))
+            a, b = cur["apcp6"][L], prev["apcp6"][L + gap]
             series["apcp_index"].append(precip_index(a, b, w))
             series["apcp_mae"].append(mae(a, b, w))
-        for metric, vals in series.items():
-            rows.append((area, metric, vals))
+        rows += [(area, metric, vals) for metric, vals in series.items()]
     return rows
 
 
 # ---------------------------------------------------------------- archivio
 
-def load_done():
-    if not os.path.exists(RESULTS):
+def load_done(name):
+    path = os.path.join(DATA_DIR, name)
+    if not os.path.exists(path):
         return set()
-    with open(RESULTS, newline="") as f:
+    with open(path, newline="") as f:
         return {r["run"] for r in csv.DictReader(f)}
 
 
-def append_rows(run, prev, rows):
-    new = not os.path.exists(RESULTS)
-    os.makedirs(os.path.dirname(RESULTS), exist_ok=True)
-    with open(RESULTS, "a", newline="") as f:
-        w = csv.writer(f)
+def append_rows(name, run, prev, rows):
+    path = os.path.join(DATA_DIR, name)
+    os.makedirs(DATA_DIR, exist_ok=True)
+    new = not os.path.exists(path)
+    with open(path, "a", newline="") as f:
+        w = csv.writer(f, lineterminator="\n" if new else line_end(path))
         if new:
             w.writerow(FIELDS)
         for area, metric, vals in rows:
@@ -275,50 +382,91 @@ def append_rows(run, prev, rows):
             w.writerow([run_id(run), run_id(prev), area, metric, txt])
 
 
+def line_end(path):
+    with open(path, "rb") as f:
+        return "\r\n" if f.readline().endswith(b"\r\n") else "\n"
+
+
 # ---------------------------------------------------------------- main
 
 def candidate_runs(now, days_back):
     last = now.replace(minute=0, second=0, microsecond=0)
-    last -= dt.timedelta(hours=last.hour % STEP)
-    n = int(days_back * 24 / STEP) + 1
-    return [last - dt.timedelta(hours=STEP * i) for i in range(n)][::-1]
+    last -= dt.timedelta(hours=last.hour % 6)
+    n = int(days_back * 24 / 6) + 1
+    return [last - dt.timedelta(hours=6 * i) for i in range(n)][::-1]
+
+
+def plan(model, now, days_back):
+    """{run: [(file, distanza)]} dei confronti ancora da fare, in ordine di tempo."""
+    todo = {}
+    for name, m, gap, hours in DATASETS:
+        if m != model:
+            continue
+        done = load_done(name)
+        first = parse_run_id(min(done)) if done else now
+        filled = now - first > dt.timedelta(days=BACKFILL_DAYS - 1)
+        for r in candidate_runs(now, days_back if filled else max(days_back, BACKFILL_DAYS)):
+            if r.hour in hours and run_id(r) not in done:
+                todo.setdefault(r, []).append((name, gap))
+    return dict(sorted(todo.items()))
+
+
+def process_model(model, now, days_back, max_runs, grid, t_start):
+    """Elabora i run mancanti di un modello. Restituisce (confronti fatti, errori)."""
+    bases, cache, ok, errors, runs = {}, {}, 0, 0, 0
+
+    def base_of(r):
+        if r not in bases:
+            bases[r] = find_base(model, r)
+        return bases[r]
+
+    def fields(r):
+        if r not in cache:
+            cache[r] = fetch_run(model, base_of(r), r, grid)
+        return cache[r]
+
+    for run, jobs in plan(model, now, days_back).items():
+        if runs >= max_runs or time.time() - t_start > TIME_BUDGET_S:
+            print(f"{model}: limite raggiunto, continuo alla prossima esecuzione.")
+            break
+        for old in [r for r in cache if r < run - dt.timedelta(hours=12)]:
+            del cache[old]
+        if base_of(run) is None:
+            print(f"{model} {run_id(run)}: non disponibile (o non ancora completo).")
+            continue
+        runs += 1
+        for name, gap in jobs:
+            prev = run - dt.timedelta(hours=gap)
+            if base_of(prev) is None:
+                print(f"{model} {run_id(run)}: manca il run di {gap} ore prima, salto.")
+                continue
+            try:
+                append_rows(name, run, prev, compare(fields(run), fields(prev), grid, gap))
+                ok += 1
+                print(f"{model} {run_id(run)} contro {run_id(prev)}: fatto", flush=True)
+            except Exception as e:  # un run difettoso non deve fermare gli altri
+                errors += 1
+                print(f"::error::{model} {run_id(run)} contro {run_id(prev)}: {e}", flush=True)
+        if errors >= 5 and ok == 0:
+            print(f"{model}: troppi errori, passo al modello successivo.")
+            break
+    return ok, errors
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--days-back", type=float, default=1.5,
                     help="quanti giorni indietro cercare run non ancora elaborati")
-    ap.add_argument("--max-runs", type=int, default=6)
+    ap.add_argument("--max-runs", type=int, default=80, help="massimo di run per modello")
     a = ap.parse_args()
 
-    done = load_done()
-    now = dt.datetime.now(dt.timezone.utc)
-    todo = [r for r in candidate_runs(now, a.days_back) if run_id(r) not in done]
-    if not todo:
-        print("Niente da fare: tutti i run recenti sono già elaborati.")
-        return
-    grid = Grid()
-    cache, count = {}, 0
-    for run in todo:
-        if count >= a.max_runs:
-            break
-        prev = run - dt.timedelta(hours=STEP)
-        if not run_complete(run):
-            print(f"{run_id(run)}: run non ancora completo, riprovo più tardi.")
-            continue
-        if not run_complete(prev):
-            print(f"{run_id(run)}: run precedente non disponibile, salto.")
-            continue
-        print(f"Elaboro {run_id(run)} contro {run_id(prev)} ...", flush=True)
-        t0 = time.time()
-        for r in (prev, run):
-            if r not in cache:
-                cache[r] = fetch_run(r, grid)
-        append_rows(run, prev, compare(cache[run], cache[prev], grid))
-        cache.pop(prev, None)
-        count += 1
-        print(f"  fatto in {time.time() - t0:.0f} s", flush=True)
-    print(f"Run elaborati: {count}")
+    now, t_start, grid = dt.datetime.now(dt.timezone.utc), time.time(), Grid()
+    ok = errors = 0
+    for model in MODELS:
+        o, e = process_model(model, now, a.days_back, a.max_runs, grid, t_start)
+        ok, errors = ok + o, errors + e
+    print(f"Confronti salvati: {ok}, errori: {errors}, tempo: {time.time() - t_start:.0f} s")
+    return 1 if errors and not ok else 0
 
 
 if __name__ == "__main__":

@@ -110,11 +110,25 @@
     <div class="empty" id="cmpEmpty" hidden></div>
   </section>
 
+  <section class="card">
+    <h2 id="errTitle">Chi ci azzecca?</h2>
+    <div id="err">
+      <div class="tiles" id="errTiles"></div>
+      <div class="two">
+        <div><h3>Errore rispetto al tempo osservato, per giorno di previsione</h3><div class="chart sm"><canvas id="c5"></canvas></div></div>
+        <div><h3 id="c6title"></h3><div class="chart sm"><canvas id="c6"></canvas></div></div>
+      </div>
+      <p class="small" id="errNote"></p>
+    </div>
+    <div class="empty" id="errEmpty" hidden></div>
+  </section>
+
   <section class="card"><details>
     <summary>Come si calcola</summary>
     <p><b>Modelli:</b> GFS (NOAA, run principale), ECMWF IFS (il modello classico europeo) ed ECMWF AIFS (il modello europeo basato su intelligenza artificiale), tutti a 0,25°. GFS e AIFS escono completi ogni 6 ore e sono confrontati con il run di 6 ore prima. L'IFS arriva a 15 giorni solo nei run delle 00 e 12 UTC, quindi è confrontato con il run di 12 ore prima.</p>
     <p><b>Confronto tra i modelli:</b> per metterli alla pari, i tre modelli sono tutti ricalcolati confrontando run distanti 12 ore (00 e 12 UTC), usando solo i run disponibili per tutti e tre, negli ultimi 30 giorni e fino a +348 h. Per questo i valori possono differire da quelli dei grafici sopra.</p>
-    <p><b>Attenzione:</b> stabile non vuol dire giusto: un modello può ripetere la stessa previsione sbagliata. Inoltre un modello che disegna campi più sfumati tende ad avere differenze più piccole.</p>
+    <p><b>Chi ci azzecca:</b> il tempo osservato è stimato con la previsione a sole 6 ore, che è quasi una fotografia della realtà. Per non far giudicare un modello da sé stesso, il riferimento è la media delle previsioni a 6 ore di GFS e IFS, uguale per tutti. L'errore si misura come la differenza tra run. Contano le previsioni dei run delle 00 e 12 UTC, solo quando ci sono tutti e tre i modelli, negli ultimi 30 giorni. Il primo e il secondo giorno vanno letti con prudenza, perché l'errore è piccolo quanto l'incertezza del riferimento.</p>
+    <p><b>Attenzione:</b> stabile non vuol dire giusto: un modello può ripetere la stessa previsione sbagliata. Inoltre, sia nella stabilità sia nell'errore, un modello che disegna campi più sfumati tende ad avere differenze più piccole.</p>
     <p><b>Temperatura a 850 hPa:</b> scarto quadratico medio tra i due campi sull'area, in °C. 0 = identici.</p>
     <p><b>Precipitazioni (accumulo in 6 ore):</b> indice da 0 a 1 = somma delle differenze assolute diviso la somma delle piogge previste dai due run. 0 = stessa pioggia negli stessi posti, 1 = piogge del tutto diverse. Quando piove pochissimo (meno di 1 mm medio) il denominatore viene fissato a 1 mm, per non segnalare come "divergenti" due pioviggini trascurabili.</p>
     <p><b>Aree:</b> Nord Italia + Alpi = riquadro 43,5–48° N, 5,5–14° E. Europa = tutti i punti entro 500 km dall'arco alpino (da Nizza a Vienna). Ogni punto pesa in proporzione alla sua superficie.</p>
@@ -148,7 +162,8 @@ state.thr = store.get("soglie", {});
 const FILES = {};   // FILES[file][run][area][metric] = [valori]
 let DATA = {};      // dati del modello scelto
 let RUNS = [];
-let c1, c2, c3, c4;
+let c1, c2, c3, c4, c5, c6;
+const ERR = {};     // ERR[istante][modello][area][metric] = [errore per scadenza 6, 12 ...]
 
 const fmtRome = new Intl.DateTimeFormat("it-IT", { timeZone: "Europe/Rome", weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 const fmtDay = new Intl.DateTimeFormat("it-IT", { timeZone: "Europe/Rome", weekday: "short", day: "numeric", month: "numeric" });
@@ -181,8 +196,16 @@ async function loadFile(name) {
   FILES[name] = out;
 }
 
+async function loadErrors() {
+  let text = ""; try { const r = await fetch("data/errori.csv?t=" + Date.now()); if (r.ok) text = await r.text(); } catch {}
+  for (const ln of text.trim().split(/\r?\n/).slice(1).filter(Boolean)) {
+    const [valid, model, area, metric, vals] = ln.split(",");
+    (((ERR[valid] ??= {})[model] ??= {})[area] ??= {})[metric] = vals.split(";").map(v => v === "" ? null : +v);
+  }
+}
+
 async function load() {
-  await Promise.all([...new Set(Object.values(MODELS).flatMap(m => [m.file, m.cmp]))].map(loadFile));
+  await Promise.all([loadErrors(), ...new Set(Object.values(MODELS).flatMap(m => [m.file, m.cmp]))].map(loadFile));
   selectModel();
 }
 
@@ -205,6 +228,7 @@ function render() {
   Object.assign(range, { min: M.min, max: M.max, step: M.step }); range.value = thr();
   document.getElementById("thrv").textContent = (+thr()).toFixed(M.dec) + (M.unit ? " " + M.unit : "");
   renderCompare(M);
+  renderErrors(M);
   const mod = MODELS[state.model];
   document.getElementById("c2title").textContent = `${mod.name}, storico: limite di attendibilità di ogni run`;
   if (!state.run) {
@@ -331,6 +355,44 @@ function renderCompare(M) {
     options: { ...common, plugins: { legend, tooltip: { callbacks: { title: t => `a ${it(t[0].parsed.x)} giorni`, label: t => `${t.dataset.label}: ${t.parsed.y.toFixed(M.dec).replace(".", ",")}${M.unit ? " " + M.unit : ""}` } } },
       scales: { x: { type: "linear", min: 0, max: 15, ticks: { stepSize: 1 }, title: { display: true, text: "distanza nel futuro (giorni)" } },
                 y: { min: 0, ...(state.metric === "apcp_index" ? { max: 1 } : {}), title: { display: true, text: state.metric === "apcp_index" ? "indice di diversità (0–1)" : M.label } } } } });
+}
+
+// ---- errore reale: stessi istanti e stesse scadenze per i tre modelli, raggruppati per giorno
+function renderErrors(M) {
+  const keys = Object.keys(MODELS), box = document.getElementById("err"), empty = document.getElementById("errEmpty"), DAYS = 14;
+  const get = (k, v) => ERR[v]?.[k]?.[state.area]?.[state.metric];
+  let valids = Object.keys(ERR).filter(v => keys.every(k => get(k, v))).sort();
+  if (valids.length) { const last = runDate(valids[valids.length - 1]); valids = valids.filter(v => last - runDate(v) <= 30 * 864e5); }
+  document.getElementById("errTitle").textContent = `Chi ci azzecca? ${state.metric === "t850_rmse" ? "Temperatura a 850 hPa" : "Precipitazioni"}, ${AREAS[state.area]}`;
+  c5?.destroy(); c6?.destroy(); c5 = c6 = null;
+  box.hidden = !valids.length; empty.hidden = !!valids.length;
+  if (!valids.length) { empty.textContent = "L'errore reale comparirà dopo la prossima esecuzione del monitor."; return; }
+  const num = v => v == null ? "n.d." : v.toFixed(M.dec).replace(".", ","), unit = M.unit ? " " + M.unit : "";
+  const days = Array.from({ length: DAYS }, (_, i) => i + 1);
+  // giorno d = scadenze da 24(d-1)+6 a 24d; la +6 h è esclusa perché è il riferimento stesso
+  const idxOf = d => [0, 1, 2, 3].map(j => 4 * (d - 1) + j).filter(j => j > 0);
+  const err = Object.fromEntries(keys.map(k => [k, days.map(d => median(valids.flatMap(v => idxOf(d).filter(j => keys.every(q => get(q, v)[j] != null)).map(j => get(k, v)[j]))))]));
+  document.getElementById("errTiles").innerHTML = keys.map(k => `<div class="tile"><div><span class="dot" style="background:${MODELS[k].color}"></span>${MODELS[k].name}</div>
+      <div class="big">${num(err[k][4])}${unit}</div><div class="small">errore tipico al 5° giorno · al 3°: ${num(err[k][2])} · al 7°: ${num(err[k][6])}</div></div>`).join("");
+  const pts = a => days.map((x, i) => ({ x, y: a[i] }));
+  const opts = { animation: false, maintainAspectRatio: false, interaction: { mode: "index", intersect: false },
+    plugins: { legend: { labels: { usePointStyle: true, pointStyle: "line" } },
+      tooltip: { callbacks: { title: t => `${t[0].parsed.x}° giorno di previsione`, label: t => `${t.dataset.label}: ${num(t.parsed.y)}${unit}` } } },
+    scales: { x: { type: "linear", min: 1, max: DAYS, ticks: { stepSize: 1 }, title: { display: true, text: "giorno di previsione" } },
+      y: { min: 0, ...(state.metric === "apcp_index" ? { max: 1 } : {}), title: { display: true, text: state.metric === "apcp_index" ? "indice (0 = perfetta, 1 = del tutto diversa)" : "errore (°C)" } } } };
+  c5 = new Chart(document.getElementById("c5"), { type: "line", options: opts,
+    data: { datasets: keys.map(k => ({ label: MODELS[k].name, data: pts(err[k]), borderColor: MODELS[k].color, backgroundColor: MODELS[k].color, borderWidth: 2, pointRadius: 2, pointHoverRadius: 5 })) } });
+  // stabilità contro errore per il modello scelto (run a 12 ore di distanza, stesso raggruppamento)
+  const m = MODELS[state.model], S = FILES[m.cmp] ?? {}, end = runDate(valids[valids.length - 1]);
+  const runs = Object.keys(S).filter(q => end - runDate(q) <= 30 * 864e5);
+  const stab = days.map(d => median(runs.flatMap(q => idxOf(d).map(j => S[q]?.[state.area]?.[state.metric]?.[j] ?? null))));
+  document.getElementById("c6title").textContent = `${m.name}: la stabilità dice il vero?`;
+  c6 = new Chart(document.getElementById("c6"), { type: "line", options: opts,
+    data: { datasets: [
+      { label: "errore reale", data: pts(err[state.model]), borderColor: m.color, backgroundColor: m.color, borderWidth: 2, pointRadius: 2 },
+      { label: "differenza tra run (12 ore)", data: pts(stab), borderColor: "#667085", backgroundColor: "#667085", borderDash: [6, 4], borderWidth: 2, pointRadius: 0 } ] } });
+  const n = valids.length;
+  document.getElementById("errNote").textContent = `${n} istanti verificati, dal ${runLabel(valids[0])} al ${runLabel(valids[n - 1])}. Più basso è meglio. Tempo osservato stimato con la previsione a 6 ore (media di GFS e IFS). A destra, per il modello scelto in alto: se la linea piena sta sopra quella tratteggiata, l'errore reale è più grande di quanto i run, somigliandosi, facciano credere.${n < 60 ? " Il periodo è ancora breve: le differenze tra modelli sono indicative." : ""}`;
 }
 
 function seg(id, key) {

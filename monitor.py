@@ -15,6 +15,8 @@ Risultati in docs/data/, letti dalla pagina web:
   results.csv, aifs_6h.csv                     confronto con il run di 6 ore prima
   gfs_12h.csv, aifs_12h.csv, ifs_12h.csv       confronto con il run di 12 ore prima
                                                (solo 00 e 12 UTC: confronto tra modelli)
+  errori.csv                                   errore rispetto al tempo osservato, stimato
+                                               con la previsione a 6 ore (media GFS e IFS)
 Fonti: NOAA; ECMWF open data (licenza CC-BY-4.0). Nessuna chiave necessaria.
 """
 
@@ -101,6 +103,10 @@ def http_get(url, headers=None, tries=5):
         except requests.RequestException as e:
             why = type(e).__name__
     raise RuntimeError(f"Download fallito ({why}): {url}")
+
+
+class MissingFile(RuntimeError):
+    """Il file non esiste nella fonte (diverso da un server che non risponde)."""
 
 
 def run_id(t):
@@ -321,7 +327,7 @@ def fetch_run(model, base, run, grid):
         url, idx = file_url(model, b, run, L)
         r = http_get(idx, tries=2)
         if r is None:
-            raise RuntimeError(f"Manca l'indice {idx}")
+            raise MissingFile(f"Manca l'indice {idx}")
         return (L, *one(url, r.text, L, grid))
 
     def job(L):
@@ -409,6 +415,116 @@ def line_end(path):
         return "\r\n" if f.readline().endswith(b"\r\n") else "\n"
 
 
+# ---------------------------------------------------------------- errore reale
+
+ERR_FILE = "errori.csv"
+ERR_LEADS = list(range(STEP, 361, STEP))
+REF_MODELS = ("gfs", "ifs")      # il riferimento è la media delle loro previsioni a +6 h
+
+
+def fetch_valid(model, run, lead, grid):
+    """(T850, pioggia delle ultime 6 ore) di una sola scadenza, provando tutte le fonti."""
+    def attempt(b):
+        def one(L):
+            url, idx = file_url(model, b, run, L)
+            resp = http_get(idx, tries=2)
+            if resp is None:
+                raise MissingFile(f"Manca l'indice {idx}")
+            f = fetch_lead_gfs if model == "gfs" else fetch_lead_ecmwf
+            return f(url, resp.text, L, grid)
+        t, p = one(lead)
+        if model == "gfs":
+            acc = {lead: p}
+            if lead - STEP not in p:
+                acc[lead - STEP] = one(lead - STEP)[1]
+            rain = rain_6h_gfs(acc, lead)
+        else:
+            rain = p if lead == STEP else p - one(lead - STEP)[1]
+            if np.mean(rain < -0.5) > 0.05:      # non è un accumulo coerente: non usabile
+                rain = np.full_like(rain, np.nan)
+        return t, np.clip(rain, 0, None)
+
+    last = None
+    for k in range(4):
+        if k:
+            time.sleep(5 * 2 ** k + 5 * random.random())
+        missing = 0
+        for b in MODELS[model]["bases"]:
+            try:
+                return attempt(b)
+            except MissingFile as e:
+                missing, last = missing + 1, last or e
+            except RuntimeError as e:
+                last = e
+        if missing == len(MODELS[model]["bases"]):
+            raise MissingFile(str(last))
+    raise last
+
+
+def verify(valid, grid):
+    """Errore di tutte le previsioni (run 00 e 12 UTC) che riguardavano l'istante
+    'valid'. Restituisce righe, o None se il riferimento non è ancora disponibile."""
+    try:
+        refs = [fetch_valid(m, valid - dt.timedelta(hours=STEP), STEP, grid) for m in REF_MODELS]
+    except MissingFile:
+        return None
+    ref_t, ref_p = (np.mean([x[i] for x in refs], axis=0) for i in (0, 1))
+    todo = [L for L in ERR_LEADS if (valid - dt.timedelta(hours=L)).hour in MAIN_RUNS]
+    rows = []
+    for model in MODELS:
+        def job(L):
+            try:
+                return L, fetch_valid(model, valid - dt.timedelta(hours=L), L, grid)
+            except MissingFile:
+                return L, None
+        with ThreadPoolExecutor(MODELS[model]["workers"]) as ex:
+            got = {L: f for L, f in ex.map(job, todo) if f is not None}
+        for area, w in grid.masks.items():
+            t = [rmse(got[L][0], ref_t, w) if L in got else math.nan for L in ERR_LEADS]
+            p = [precip_index(got[L][1], ref_p, w) if L in got and np.isfinite(got[L][1]).all()
+                 else math.nan for L in ERR_LEADS]
+            rows += [(model, area, "t850_rmse", t), (model, area, "apcp_index", p)]
+    return rows
+
+
+def process_errors(now, grid, t_start):
+    path = os.path.join(DATA_DIR, ERR_FILE)
+    done = set()
+    if os.path.exists(path):
+        with open(path, newline="") as f:
+            done = {r["valid"] for r in csv.DictReader(f)}
+    ok = errors = 0
+    for valid in candidate_runs(now, BACKFILL_DAYS)[::-1]:      # dal più recente
+        if run_id(valid) in done:
+            continue
+        if time.time() - t_start > TIME_BUDGET_S:
+            print("errori: limite di tempo raggiunto, continuo alla prossima esecuzione.")
+            break
+        try:
+            rows = verify(valid, grid)
+        except Exception as e:                   # si riprova alla prossima esecuzione
+            errors += 1
+            print(f"::error::errore reale {run_id(valid)}: {e}", flush=True)
+            if errors >= 5 and ok == 0:
+                break
+            continue
+        if rows is None:
+            print(f"errore reale {run_id(valid)}: riferimento non ancora disponibile.")
+            continue
+        new = not os.path.exists(path)
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(path, "a", newline="") as f:
+            w = csv.writer(f, lineterminator="\n")
+            if new:
+                w.writerow(["valid", "model", "area", "metric", "values"])
+            for model, area, metric, vals in rows:
+                w.writerow([run_id(valid), model, area, metric,
+                            ";".join("" if math.isnan(v) else f"{v:.3f}" for v in vals)])
+        ok += 1
+        print(f"errore reale {run_id(valid)}: fatto", flush=True)
+    return ok, errors
+
+
 # ---------------------------------------------------------------- main
 
 def candidate_runs(now, days_back):
@@ -485,6 +601,8 @@ def main():
     for model in MODELS:
         o, e = process_model(model, now, a.days_back, a.max_runs, grid, t_start)
         ok, errors = ok + o, errors + e
+    o, e = process_errors(now, grid, t_start)
+    ok, errors = ok + o, errors + e
     print(f"Confronti salvati: {ok}, errori: {errors}, tempo: {time.time() - t_start:.0f} s")
     return 1 if errors and not ok else 0
 

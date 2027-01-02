@@ -1,4 +1,4 @@
-name: Monitor previsioni GFS
+name: Monitor previsioni meteo
 
 on:
   schedule:
@@ -27,10 +27,22 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
+      # copia dei run AIGFS, che la NOAA tiene online solo pochi giorni
+      - uses: actions/cache/restore@v5
+        with:
+          path: archivio
+          key: aigfs-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: aigfs-
       - name: Confronta i run
         run: |
           GIORNI="${{ github.event.inputs.giorni }}"
-          python monitor.py --days-back "${GIORNI:-1.5}" --max-runs 80
+          python monitor.py --days-back "${GIORNI:-1.5}" --max-runs 200
+      - name: Conserva la copia dei run AIGFS
+        if: always() && hashFiles('archivio/nuovo.txt') != ''
+        uses: actions/cache/save@v5
+        with:
+          path: archivio
+          key: aigfs-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Salva i risultati
         run: |
           git config user.name "meteo-monitor"
